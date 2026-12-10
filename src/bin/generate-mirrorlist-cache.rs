@@ -997,6 +997,10 @@ fn get_drc(repositories: &[Repository]) -> Vec<StringBoolMap> {
 /// entry if the mirror's hash is not already in the cache. Different mirrors
 /// may serve different versions of repomd.xml due to sync lag, so all mirrors
 /// must be checked to ensure dnf can match regardless of which mirror it uses.
+/// The HTTP downloads run across a thread pool because the serial version
+/// needed 9-14 minutes per cycle (~1456 requests × ~0.5s), leaving the
+/// metalink stale for minutes after a mirror update; with parallel workers
+/// the network phase finishes in seconds.
 fn verify_repomd_from_mirror(fdcdc: &mut Vec<FileDetailsCacheDirectoryType>) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -1010,76 +1014,115 @@ fn verify_repomd_from_mirror(fdcdc: &mut Vec<FileDetailsCacheDirectoryType>) {
         }
     };
 
-    let mirrors = [
+    const MIRRORS: [&str; 2] = [
         "https://repo.openeuler.org",
         "https://repo.openeuler.openatom.cn",
     ];
+    const VERIFY_THREADS: usize = 32;
+
+    // dirname: "openeuler/openEuler-22.03-LTS-SP4/update/x86_64/repodata"
+    // → path:  "openEuler-22.03-LTS-SP4/update/x86_64/repodata"
+    // → URL:   "https://repo.openeuler.org/openEuler-22.03-LTS-SP4/update/x86_64/repodata/repomd.xml"
+    let targets: Vec<(usize, String)> = fdcdc
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, dir_entry)| {
+            let dirname = dir_entry.directory();
+            let path = dirname.strip_prefix("openeuler/")?;
+            if dirname.ends_with("/repodata") {
+                Some((idx, path.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // (cache index, sha256, sha512, size)
+    type HashResult = (usize, String, String, u64);
+    let chunk_size = (targets.len() + VERIFY_THREADS - 1) / VERIFY_THREADS;
+
+    let (all_results, errors): (Vec<Vec<HashResult>>, i32) = {
+        let mut total_errors = 0i32;
+        let results: Vec<Vec<HashResult>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .chunks(chunk_size.max(1))
+                .map(|chunk| {
+                    let client = client.clone();
+                    scope.spawn(move || {
+                        let mut out: Vec<HashResult> = Vec::new();
+                        let mut errs = 0i32;
+                        for (dir_idx, path) in chunk {
+                            for mirror_base in MIRRORS {
+                                let url = format!("{}/{}/repomd.xml", mirror_base, path);
+                                let resp = match client.get(&url).send() {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        errs += 1;
+                                        continue;
+                                    }
+                                };
+                                if !resp.status().is_success() {
+                                    errs += 1;
+                                    continue;
+                                }
+                                let contents = match resp.bytes() {
+                                    Ok(b) => b,
+                                    Err(_) => {
+                                        errs += 1;
+                                        continue;
+                                    }
+                                };
+                                out.push((
+                                    *dir_idx,
+                                    format!("{:x}", Sha256::digest(&contents)),
+                                    format!("{:x}", Sha512::digest(&contents)),
+                                    contents.len() as u64,
+                                ));
+                            }
+                        }
+                        (out, errs)
+                    })
+                })
+                .collect();
+            let mut combined = Vec::with_capacity(handles.len());
+            for h in handles {
+                match h.join() {
+                    Ok((res, errs)) => {
+                        total_errors += errs;
+                        combined.push(res);
+                    }
+                    Err(_) => {
+                        total_errors += 1;
+                    }
+                }
+            }
+            combined
+        });
+        (results, total_errors)
+    };
 
     let mut verified: i32 = 0;
     let mut added: i32 = 0;
-    let mut errors: i32 = 0;
+    let now_ts = Utc::now().timestamp() as u64;
 
-    for dir_entry in fdcdc.iter_mut() {
-        let dirname = dir_entry.directory().to_string();
-
-        if !dirname.ends_with("/repodata") {
-            continue;
-        }
-
-        // dirname: "openeuler/openEuler-22.03-LTS-SP4/update/x86_64/repodata"
-        // → path: "openEuler-22.03-LTS-SP4/update/x86_64/repodata"
-        // → URL:  "https://repo.openeuler.org/openEuler-22.03-LTS-SP4/update/x86_64/repodata/repomd.xml"
-        let path = match dirname.strip_prefix("openeuler/") {
-            Some(p) => p,
-            None => continue,
-        };
-
-        let files = &mut dir_entry.FileDetailsCacheFiles;
-        let file_idx = find_in_file_details_cache_files_cache(files, "repomd.xml");
-        if file_idx < 0 {
-            continue;
-        }
-        let details = &mut files[file_idx as usize].FileDetails;
-
-        for mirror_base in &mirrors {
-            let url = format!("{}/{}/repomd.xml", mirror_base, path);
-
-            let resp = match client.get(&url).send() {
-                Ok(r) => r,
-                Err(_) => {
-                    errors += 1;
-                    continue;
-                }
-            };
-
-            if !resp.status().is_success() {
-                errors += 1;
+    for thread_results in all_results {
+        for (dir_idx, mirror_sha256, mirror_sha512, mirror_size) in thread_results {
+            verified += 1;
+            let dir_entry = &mut fdcdc[dir_idx];
+            let files = &mut dir_entry.FileDetailsCacheFiles;
+            let file_idx = find_in_file_details_cache_files_cache(files, "repomd.xml");
+            if file_idx < 0 {
                 continue;
             }
-
-            let contents = match resp.bytes() {
-                Ok(b) => b,
-                Err(_) => {
-                    errors += 1;
-                    continue;
-                }
-            };
-
-            let mirror_sha256 = format!("{:x}", Sha256::digest(&contents));
-            let mirror_sha512 = format!("{:x}", Sha512::digest(&contents));
-            let mirror_size = contents.len() as u64;
-
-            verified += 1;
-
-            let has_match = details.iter().any(|fd| {
-                fd.has_SHA256() && fd.SHA256() == mirror_sha256
-            });
+            let details = &mut files[file_idx as usize].FileDetails;
+            let has_match = details
+                .iter()
+                .any(|fd| fd.has_SHA256() && fd.SHA256() == mirror_sha256);
             if has_match {
                 continue;
             }
-
             let mut new_entry = FileDetailsType::new();
-            new_entry.set_TimeStamp(Utc::now().timestamp() as u64);
+            new_entry.set_TimeStamp(now_ts);
             new_entry.set_Size(mirror_size);
             new_entry.set_SHA256(mirror_sha256);
             new_entry.set_SHA512(mirror_sha512);
