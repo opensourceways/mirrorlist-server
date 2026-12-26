@@ -1,7 +1,7 @@
 #![deny(warnings)]
 
 pub mod common;
-mod conditional_verify;
+use common::conditional_verify;
 
 use common::functions::{
     find_in_file_details_cache_directory_cache, find_in_int_int_map, find_in_int_repeated_int_map,
