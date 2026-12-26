@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 pub mod common;
+mod conditional_verify;
 
 use common::functions::{
     find_in_file_details_cache_directory_cache, find_in_int_int_map, find_in_int_repeated_int_map,
@@ -972,6 +973,18 @@ fn do_metalink(
     let mut doc = metalink_header();
     doc.push_str(" <files>\n");
     let _ = writeln!(doc, "  <file name=\"{}\">", file);
+
+    // Conditional real-time verification: for repomd.xml queries, check
+    // if the mirror's content has changed since the protobuf cache was
+    // generated. If it has, compute and embed the real-time hash instead
+    // of the potentially stale cached one.
+    let realtime_hash = if file == "repomd.xml" {
+        let repo_path = dir.strip_prefix("openeuler/").unwrap_or(&dir);
+        conditional_verify::verify_repomd(repo_path)
+    } else {
+        None
+    };
+
     let mut count = 0;
     for e in fdcf {
         if e.filename() != file {
@@ -979,9 +992,20 @@ fn do_metalink(
         }
         for fd in &e.FileDetails {
             if count == 0 {
-                // It does not make much sense that a filename can have multiple file_details
-                // Just use the first one
-                doc += &metalink_details(fd, "  ".to_string());
+                if let Some(ref rt) = realtime_hash {
+                    let mut live = FileDetailsType::new();
+                    live.set_TimeStamp(fd.TimeStamp());
+                    live.set_Size(rt.size);
+                    if !rt.sha256.is_empty() {
+                        live.set_SHA256(rt.sha256.clone());
+                    }
+                    if !rt.sha512.is_empty() {
+                        live.set_SHA512(rt.sha512.clone());
+                    }
+                    doc += &metalink_details(&live, "  ".to_string());
+                } else {
+                    doc += &metalink_details(fd, "  ".to_string());
+                }
             } else {
                 if count == 1 {
                     doc += "   <mm0:alternates>\n";
